@@ -41,6 +41,7 @@ export function useSnapPoints({
         }
       : undefined,
   );
+  const [containerSize, setContainerSize] = React.useState<{ width: number; height: number } | null>(null);
 
   React.useEffect(() => {
     function onResize() {
@@ -53,6 +54,48 @@ export function useSnapPoints({
 
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  // Containers can be resized independently of the window, so observe the
+  // container size and recalculate percentage snap points instead of caching
+  // the size from mount time.
+  React.useEffect(() => {
+    if (!container) {
+      setContainerSize(null);
+      return;
+    }
+
+    const updateContainerSize = () => {
+      const rect = container.getBoundingClientRect();
+      setContainerSize((previous) =>
+        previous && previous.width === rect.width && previous.height === rect.height
+          ? previous
+          : { width: rect.width, height: rect.height },
+      );
+    };
+
+    updateContainerSize();
+    const resizeObserver = new ResizeObserver(updateContainerSize);
+    resizeObserver.observe(container);
+
+    return () => resizeObserver.disconnect();
+  }, [container]);
+
+  const resolvedContainerSize = React.useMemo(() => {
+    if (container && typeof window !== 'undefined') {
+      return (
+        containerSize ?? {
+          width: container.getBoundingClientRect().width,
+          height: container.getBoundingClientRect().height,
+        }
+      );
+    }
+
+    if (typeof window !== 'undefined') {
+      return { width: window.innerWidth, height: window.innerHeight };
+    }
+
+    return { width: 0, height: 0 };
+  }, [container, containerSize, windowDimensions]);
 
   const isLastSnapPoint = React.useMemo(
     () => activeSnapPoint === snapPoints?.[snapPoints.length - 1] || null,
@@ -73,12 +116,6 @@ export function useSnapPoints({
     !snapPoints;
 
   const snapPointsOffset = React.useMemo(() => {
-    const containerSize = container
-      ? { width: container.getBoundingClientRect().width, height: container.getBoundingClientRect().height }
-      : typeof window !== 'undefined'
-      ? { width: window.innerWidth, height: window.innerHeight }
-      : { width: 0, height: 0 };
-
     return (
       snapPoints?.map((snapPoint) => {
         const isPx = typeof snapPoint === 'string';
@@ -89,24 +126,27 @@ export function useSnapPoints({
         }
 
         if (isVertical(direction)) {
-          const height = isPx ? snapPointAsNumber : windowDimensions ? snapPoint * containerSize.height : 0;
+          const axisSize = resolvedContainerSize.height;
+          const extent = isPx ? snapPointAsNumber : windowDimensions ? snapPoint * axisSize : 0;
 
           if (windowDimensions) {
-            return direction === 'bottom' ? containerSize.height - height : -containerSize.height + height;
+            return direction === 'bottom' ? axisSize - extent : -axisSize + extent;
           }
 
-          return height;
+          return extent;
         }
-        const width = isPx ? snapPointAsNumber : windowDimensions ? snapPoint * containerSize.width : 0;
+
+        const axisSize = resolvedContainerSize.width;
+        const extent = isPx ? snapPointAsNumber : windowDimensions ? snapPoint * axisSize : 0;
 
         if (windowDimensions) {
-          return direction === 'right' ? containerSize.width - width : -containerSize.width + width;
+          return direction === 'right' ? axisSize - extent : -axisSize + extent;
         }
 
-        return width;
+        return extent;
       }) ?? []
     );
-  }, [snapPoints, windowDimensions, container]);
+  }, [snapPoints, windowDimensions, container, containerSize, direction, resolvedContainerSize]);
 
   const activeSnapPointOffset = React.useMemo(
     () => (activeSnapPointIndex !== null ? snapPointsOffset?.[activeSnapPointIndex] : null),
@@ -115,6 +155,8 @@ export function useSnapPoints({
 
   const snapToPoint = React.useCallback(
     (dimension: number) => {
+      // Ignore out-of-bounds offsets (e.g. `snapPointsOffset[-1]`).
+      if (typeof dimension !== 'number' || Number.isNaN(dimension)) return;
       const newSnapPointIndex = snapPointsOffset?.findIndex((snapPointDim) => snapPointDim === dimension) ?? null;
       onSnapPointChange(newSnapPointIndex);
 
@@ -143,7 +185,7 @@ export function useSnapPoints({
 
       setActiveSnapPoint(snapPoints?.[Math.max(newSnapPointIndex, 0)]);
     },
-    [drawerRef.current, snapPoints, snapPointsOffset, fadeFromIndex, overlayRef, setActiveSnapPoint],
+    [drawerRef.current, snapPoints, snapPointsOffset, fadeFromIndex, overlayRef, setActiveSnapPoint, direction],
   );
 
   React.useEffect(() => {
@@ -167,7 +209,15 @@ export function useSnapPoints({
     velocity: number;
     dismissible: boolean;
   }) {
-    if (fadeFromIndex === undefined) return;
+    if (
+      fadeFromIndex === undefined ||
+      !snapPoints ||
+      snapPoints.length === 0 ||
+      !snapPointsOffset ||
+      snapPointsOffset.length === 0
+    ) {
+      return;
+    }
 
     const currentPosition =
       direction === 'bottom' || direction === 'right'
@@ -185,7 +235,7 @@ export function useSnapPoints({
 
     if (!snapToSequentialPoint && velocity > 2 && !hasDraggedUp) {
       if (dismissible) closeDrawer();
-      else snapToPoint(snapPointsOffset[0]); // snap to initial point
+      else snapToPoint(snapPointsOffset[0] as number); // snap to initial point
       return;
     }
 
@@ -195,14 +245,20 @@ export function useSnapPoints({
     }
 
     // Find the closest snap point to the current position
-    const closestSnapPoint = snapPointsOffset?.reduce((prev, curr) => {
-      if (typeof prev !== 'number' || typeof curr !== 'number') return prev;
-
-      return Math.abs(curr - currentPosition) < Math.abs(prev - currentPosition) ? curr : prev;
+    let closestSnapPoint: number | undefined;
+    let closestDistance = Number.POSITIVE_INFINITY;
+    snapPointsOffset.forEach((snapPointOffset) => {
+      if (typeof snapPointOffset !== 'number' || Number.isNaN(snapPointOffset)) return;
+      const distance = Math.abs(snapPointOffset - currentPosition);
+      if (distance < closestDistance) {
+        closestDistance = distance;
+        closestSnapPoint = snapPointOffset;
+      }
     });
 
-    const dim = isVertical(direction) ? window.innerHeight : window.innerWidth;
-    if (velocity > VELOCITY_THRESHOLD && Math.abs(draggedDistance) < dim * 0.4) {
+    // Measure the velocity step against the same axis size used for the offsets.
+    const axisSize = isVertical(direction) ? resolvedContainerSize.height : resolvedContainerSize.width;
+    if (velocity > VELOCITY_THRESHOLD && Math.abs(draggedDistance) < axisSize * 0.4) {
       const dragDirection = hasDraggedUp ? 1 : -1; // 1 = up, -1 = down
 
       // Don't do anything if we swipe upwards while being on the last snap point
@@ -217,11 +273,32 @@ export function useSnapPoints({
 
       if (activeSnapPointIndex === null) return;
 
-      snapToPoint(snapPointsOffset[activeSnapPointIndex + dragDirection]);
+      const targetSnapPointIndex = activeSnapPointIndex + dragDirection;
+
+      // Clamp at the expanded edge.
+      if (targetSnapPointIndex >= snapPoints.length) {
+        snapToPoint(snapPointsOffset[snapPoints.length - 1] as number);
+        return;
+      }
+
+      // Past the first snap: dismissible closes (and returns so it is not
+      // snapped back); non-dismissible stays on the first snap.
+      if (targetSnapPointIndex < 0) {
+        if (dismissible) {
+          closeDrawer();
+          return;
+        }
+        snapToPoint(snapPointsOffset[0] as number);
+        return;
+      }
+
+      snapToPoint(snapPointsOffset[targetSnapPointIndex] as number);
       return;
     }
 
-    snapToPoint(closestSnapPoint);
+    if (typeof closestSnapPoint === 'number') {
+      snapToPoint(closestSnapPoint);
+    }
   }
 
   function onDrag({ draggedDistance }: { draggedDistance: number }) {
